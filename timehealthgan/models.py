@@ -153,5 +153,5 @@ class TimeHealthGAN(TimeGAN):
                 )
 
             for key, value in metrics.items():
-                suffix = "C" if key != "emsas" else "" + str(key)
+                suffix = ("C" if key != "emsas" else "") + str(key)
                 self.log(f"val_{suffix}", value, prog_bar=True)
