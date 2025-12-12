@@ -32,8 +32,9 @@ setup(
         "pandas==1.5.3",
         "scikit-learn==1.4.2",
         "timegan-pytorch",
+        "torchmetrics",
     ],
-    extras_requires={
+    extras_require={
         "experiments": [
             "wandb==0.17.4",
             "rpy2==3.5.16",
@@ -43,6 +44,10 @@ setup(
             "tslearn==0.6.3",
             "optuna==4.3.0",
             "ipykernel",
+            "joblib",
+            "scipy",
+            "tqdm",
+            "openpyxl",
         ],
     },
     url="https://github.com/RubenBranco/TimeHealthGAN",
