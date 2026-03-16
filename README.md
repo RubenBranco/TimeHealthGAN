@@ -54,6 +54,13 @@ pip install -e ".[experiments]"
 
 ### Additional Dependencies
 
+Our PyTorch Lightning implementation of TimeGAN, which TimeHealthGAN extends, can be found and installed [here](https://github.com/RubenBranco/timegan-pytorch).
+
+```bash
+# Install TimeGAN PyTorch Lightning implementation
+pip install git+https://github.com/RubenBranco/timegan-pytorch.git
+```
+
 Our extension of the Multi-Sequence Aggregate Similarity, used for quantitative analysis, can be found and installed [here](https://github.com/RubenBranco/msas-pytorch).
 
 ```bash
