@@ -24,6 +24,7 @@ setup(
     keywords="mixed-type longitudinal clinical data, generative models, deep learning",
     packages=[
         "timehealthgan",
+        "timehealthgan.baselines",
     ],
     install_requires=[
         "torch==2.3.1",
@@ -31,6 +32,13 @@ setup(
         "numpy==1.23.5",
         "pandas==1.5.3",
         "scikit-learn==1.4.2",
+        # Pinned, not bare: scipy.stats.boxcox supplies the MLE lambda for all
+        # four continuous features of the HealthGym V1 baseline
+        # (timehealthgan/baselines/healthgym_v1.py:71), so a scipy release that
+        # changes the optimiser moves lambda, moves the whole design matrix, and
+        # moves every number the baseline reports. 1.15.2 is the version every
+        # figure on this branch was produced with.
+        "scipy==1.15.2",
         "timegan-pytorch",
         "torchmetrics",
     ],
@@ -45,7 +53,6 @@ setup(
             "optuna==4.3.0",
             "ipykernel",
             "joblib",
-            "scipy",
             "tqdm",
             "openpyxl",
         ],
