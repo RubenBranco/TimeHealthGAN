@@ -51,6 +51,7 @@ setup(
             "matplotlib==3.9.0",
             "tslearn==0.6.3",
             "optuna==4.3.0",
+            "statsmodels==0.14.4",
             "ipykernel",
             "joblib",
             "tqdm",

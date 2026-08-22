@@ -177,3 +177,6 @@ cython_debug/
 *.pkl
 
 .DS_Store
+
+# Figures the descriptive_statistics notebooks regenerate on every run
+descriptive_statistics/*.pdf
