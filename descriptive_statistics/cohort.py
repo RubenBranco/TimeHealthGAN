@@ -10,13 +10,8 @@ score s -> s + 1); the endpoint rules below are the raw-scale equivalents of
 ``test_cohort.py::test_snapshots_match_datamodule`` proves the two agree
 snapshot for snapshot on the real cohort.
 
-Cross-references are by symbol name rather than line number on purpose: ``data.py``
-carries uncommitted working-tree edits and the paper sources live in another
-repository, so line numbers do not stay true.
-
-Requires ``statsmodels`` (>= 0.14; the pinned environment has 0.14.4) for the
-Kaplan-Meier estimator in :func:`km_cumulative_incidence`. It is not listed in
-``setup.py``, so an environment built from ``setup.py`` alone will not have it.
+Requires ``statsmodels`` for the Kaplan-Meier estimator in
+:func:`km_cumulative_incidence` (pinned at 0.14.4 in ``setup.py``).
 """
 from __future__ import annotations
 
@@ -84,10 +79,8 @@ def load_analysis_cohort(data_dir: Path = DATA_DIR) -> pd.DataFrame:
     patient is dropped when all 12 ALSFRS-R items are missing at every visit.
     Asserts the cohort sizes the paper reports.
 
-    The value-set assertion runs on the **train** split and on all 12 items, because
-    ``encode_features`` fits the item categories on train and reuses them for test:
-    if a value were absent from train the code mapping would differ from the one
-    assumed here, and the exclusion needs ``-1`` to be present for every item.
+    The value-set assertion runs on the train split, because ``encode_features`` fits
+    the item categories there and reuses them for test.
     """
     raw = pd.concat([_read_split(data_dir, "train"), _read_split(data_dir, "test")], ignore_index=True)
     train_refs = set(raw.loc[raw["split"] == "train", "REF"])
@@ -206,9 +199,6 @@ KM_LANDMARK_LABELS: Dict[int, str] = {180: "By 180 days", 365: "By 1 year", 730:
 
 def km_inputs(patients: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
     """Time-to-event inputs for one endpoint, from a :func:`endpoint_patients` frame.
-
-    These are the epidemiological choices behind every survival number in the paper,
-    so they live here rather than in a notebook cell:
 
     * **at risk** - patients whose ``status`` is ``incident`` or ``never``. Prevalent
       patients are already critical when follow-up starts and excluded patients never
@@ -386,11 +376,8 @@ def latex_table1_block(stats: List[dict], n_patients: int, n_visits: int) -> str
     Matches the surrounding rows: ``Min/Q1/Median/Q3/Max`` for distributions, ``n (xx.xx\\%)``
     without thousands separators for counts, ``\\makecell[l]`` for two-line cells. Every row
     carries its own denominator, because the host table's column header says ``N=1560`` while
-    this block is at ``N=1520``.
-
-    ``n_patients`` and ``n_visits`` land in the manuscript, so they are cross-checked against
-    the statistics rather than trusted: a mismatch means the caller summarised one cohort and
-    labelled it with another's totals.
+    this block is at ``N=1520``. ``n_patients`` and ``n_visits`` are cross-checked against
+    the statistics rather than trusted.
     """
     by_label = {s["label"]: s for s in stats}
     assert int(by_label["Single-visit patients"]["den"]) == int(n_patients), (
@@ -489,18 +476,9 @@ def _short_long_header() -> Tuple[str, str]:
 def latex_endpoint_table(summary: pd.DataFrame, k: int = HORIZON_DAYS) -> str:
     """Endpoint statistics table (endpoints as columns), for the endpoint section of data.tex.
 
-    The output is the table the paper carries, caption included, so a notebook cell is
-    paste-ready. Layout decisions, all forced by the manuscript (settled 2026-08-22):
-
-    * The preprint text column is 390pt wide and this body is about 440pt at
-      ``\\footnotesize`` whatever the labels say (the ``n (xx.x%)`` cells set the width), so
-      the tabular is set in ``\\scriptsize`` with ``\\tabcolsep`` at 3pt, which measures
-      378pt. The size is scoped to the tabular so the caption keeps the class size.
-    * With the width solved that way the labels can be plain words: the status rows are
-      indented under *Ever critical* instead of prevalent/incident, and the time rows reuse
-      the same vocabulary.
-    * ``[!t]``, not ``[t]``: at ``[t]`` LaTeX judges the float too tall for the top of a
-      page and defers it, together with every later table, to the end of the document.
+    Caption included, so a notebook cell is paste-ready. The tabular is scoped to
+    ``\\scriptsize`` at 3pt column padding, which is what fits the 390pt text column, and
+    the float is ``[!t]``, because at ``[t]`` LaTeX defers it to the end of the document.
     """
     es = list(ENDPOINTS)
     v = lambda e, stat, split="all": summary_value(summary, e, stat, split)
@@ -572,10 +550,8 @@ def latex_endpoint_table(summary: pd.DataFrame, k: int = HORIZON_DAYS) -> str:
 def latex_endpoint_split_table(summary: pd.DataFrame, k: int = HORIZON_DAYS) -> str:
     """Snapshot counts and positive rate per split: the balance the prognostic AUROCs see.
 
-    Emitted as the paper carries it, caption included. The header is two-level (Train / Test
-    over Snapshots / Positive) and the long endpoint names use the same abbreviation as the
-    endpoint table, because a single-level header with the names spelled out overflows the
-    390pt text column by about 30pt at ``\\footnotesize``.
+    Caption included. The header is two-level (Train / Test over Snapshots / Positive),
+    which is what keeps the endpoint names inside the 390pt text column.
     """
     v = lambda e, stat, split: summary_value(summary, e, stat, split)
     n_train, n_test = int(v(1, "patients", "train")), int(v(1, "patients", "test"))
@@ -610,6 +586,348 @@ def latex_endpoint_split_table(summary: pd.DataFrame, k: int = HORIZON_DAYS) -> 
         "\\end{tabular}",
         f"\\caption{{{caption}}}",
         "\\label{table:data.endpoint.split}",
+        "\\end{table}",
+    ]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- synthetic cohorts
+DELTA_COLUMN = "medianDate"
+# left edges of the visit-count strata the length-matched comparison standardises over;
+# wide enough at the tail that a generated cohort is unlikely to leave one empty
+VISIT_COUNT_BINS: Tuple[int, ...] = (1, 2, 3, 4, 5, 7, 10, 15)
+
+
+def synthetic_cohort(gen_df: pd.DataFrame, split: str = "synthetic") -> pd.DataFrame:
+    """One generated dataframe in the shape the endpoint functions expect.
+
+    ``BrainteaserDataModule.sample_to_df`` decodes the items back to the raw scale
+    (-1 missing, 0..4) and inverse-transforms ``medianDate`` into the per-visit day delta,
+    so a generated frame differs from the CSV only in carrying deltas rather than dates.
+    ``t_days`` is the running sum of those deltas with the first visit's delta dropped: the
+    encoder writes 0 there and generators do not, and ``evaluation_notebooks/metrics.py``
+    zeroes the same element before scoring.
+
+    Visit order is the order the generator emitted the visits in; there is no date to sort
+    on, so the row order is preserved rather than re-derived.
+    """
+    missing_cols = [c for c in ["REF", DELTA_COLUMN, *ITEMS] if c not in gen_df.columns]
+    assert not missing_cols, missing_cols
+    out = gen_df[["REF", DELTA_COLUMN, *ITEMS]].copy().reset_index(drop=True)
+    # the categorical decode is the only thing standing between the model's category
+    # codes and the raw-scale rules in ENDPOINTS; a code that reached here undecoded
+    # would land on the wrong side of every threshold, silently
+    values = set(np.unique(out[ITEMS].to_numpy()).tolist())
+    assert values <= {float(v) for v in (MISSING, 0, 1, 2, 3, 4)}, sorted(values)
+    deltas = out.pop(DELTA_COLUMN).astype(float)
+    assert (deltas >= 0).all(), float(deltas.min())
+    out["split"] = split
+    out["visit_idx"] = out.groupby("REF", sort=False).cumcount()
+    out["t_days"] = (
+        deltas.where(out["visit_idx"] > 0, 0.0).groupby(out["REF"], sort=False).cumsum()
+    )
+    return out[["REF", "split", "visit_idx", "t_days", *ITEMS]]
+
+
+def _pct(num, den) -> float:
+    return 100.0 * float(num) / float(den) if den else np.nan
+
+
+def prevalence_stats(df: pd.DataFrame) -> pd.DataFrame:
+    """Ever critical, critical at the first visit, and time to transition, per endpoint.
+
+    Read off :func:`endpoint_patients` for whatever cohort ``df`` describes, real or
+    generated, so both columns of the comparison are labelled by one function.
+
+    Percentages are shares of the patients whose defining item is observed at some visit
+    (``status != "excluded"``); ``days_to_critical_*`` summarise the incident patients only.
+    """
+    rows = []
+    for e, (short, long_, _) in ENDPOINTS.items():
+        pat = endpoint_patients(df, e)
+        counts = pat["status"].value_counts()
+        n_observed = int((pat["status"] != "excluded").sum())
+        n_prevalent = int(counts.get("prevalent", 0))
+        n_incident = int(counts.get("incident", 0))
+        _, q1, median, q3, _ = _quantiles(pat.loc[pat["status"] == "incident", "event_days"])
+        rows.append(
+            dict(
+                endpoint=short,
+                name=long_,
+                n_patients=int(len(pat)),
+                n_observed=n_observed,
+                n_prevalent=n_prevalent,
+                n_incident=n_incident,
+                n_never=int(counts.get("never", 0)),
+                n_excluded=int(counts.get("excluded", 0)),
+                observed_pct=_pct(n_observed, len(pat)),
+                ever_pct=_pct(n_prevalent + n_incident, n_observed),
+                first_visit_pct=_pct(n_prevalent, n_observed),
+                incident_pct=_pct(n_incident, n_observed),
+                days_to_critical_q1=q1,
+                days_to_critical_median=median,
+                days_to_critical_q3=q3,
+            )
+        )
+    return pd.DataFrame(rows).set_index("endpoint")
+
+
+def visit_stats(df: pd.DataFrame) -> pd.Series:
+    """How much follow-up a cohort carries: visits per patient and days of follow-up."""
+    pp = per_patient(df)
+    _, visits_q1, visits_median, visits_q3, visits_max = _quantiles(pp["n_visits"])
+    _, days_q1, days_median, days_q3, _ = _quantiles(pp["followup_days"])
+    return pd.Series(
+        {
+            "n_patients": float(len(pp)),
+            "n_visits": float(pp["n_visits"].sum()),
+            "visits_mean": float(pp["n_visits"].mean()),
+            "visits_q1": visits_q1,
+            "visits_median": visits_median,
+            "visits_q3": visits_q3,
+            "visits_max": visits_max,
+            "single_visit_pct": _pct(int((pp["n_visits"] == 1).sum()), len(pp)),
+            "followup_days_mean": float(pp["followup_days"].mean()),
+            "followup_days_q1": days_q1,
+            "followup_days_median": days_median,
+            "followup_days_q3": days_q3,
+        }
+    )
+
+
+def visit_count_strata(n_visits, bins: Tuple[int, ...] = VISIT_COUNT_BINS) -> pd.Series:
+    """Bin visit counts into the labelled, left-closed strata in ``bins``."""
+    edges = [float(b) for b in bins] + [np.inf]
+    labels = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        if np.isinf(hi):
+            labels.append(f"{int(lo)}+")
+        elif hi - lo == 1:
+            labels.append(str(int(lo)))
+        else:
+            labels.append(f"{int(lo)}-{int(hi) - 1}")
+    return pd.cut(pd.Series(n_visits), bins=edges, right=False, labels=labels)
+
+
+def ever_critical_by_visit_count(
+    df: pd.DataFrame, endpoint: int, bins: Tuple[int, ...] = VISIT_COUNT_BINS
+) -> pd.DataFrame:
+    """Observed patients and their ever-critical share, within each visit-count stratum."""
+    pat = endpoint_patients(df, endpoint)
+    pat = pat.assign(n_visits=df.groupby("REF").size().reindex(pat.index))
+    observed = pat[pat["status"] != "excluded"]
+    strata = visit_count_strata(observed["n_visits"], bins)
+    ever = observed["status"].isin(["prevalent", "incident"]).groupby(strata, observed=False)
+    return pd.DataFrame({"n_observed": ever.size(), "ever_pct": 100.0 * ever.mean()})
+
+
+def visit_count_weights(
+    df: pd.DataFrame, endpoint: int, bins: Tuple[int, ...] = VISIT_COUNT_BINS
+) -> pd.Series:
+    """The visit-count distribution of one endpoint's observed patients, as weights."""
+    n_observed = ever_critical_by_visit_count(df, endpoint, bins)["n_observed"]
+    return n_observed / float(n_observed.sum())
+
+
+def standardized_ever_pct(
+    df: pd.DataFrame,
+    endpoint: int,
+    weights: pd.Series,
+    bins: Tuple[int, ...] = VISIT_COUNT_BINS,
+) -> Tuple[float, float]:
+    """Ever-critical share of ``df``, reweighted to a reference visit-count distribution.
+
+    Direct standardisation: ``df``'s stratum-specific shares combined with the reference
+    cohort's stratum weights (:func:`visit_count_weights`), i.e. the ever-critical rate the
+    cohort would show if its trajectories were as long as the reference's.
+
+    A stratum ``df`` has no patients in is dropped and the surviving weights renormalised.
+    The second return value is the share of the reference weight that survived, and should
+    be quoted with the first.
+    """
+    table = ever_critical_by_visit_count(df, endpoint, bins)
+    w = pd.Series(weights).reindex(table.index).fillna(0.0)
+    present = table["ever_pct"].notna()
+    covered = float(w[present].sum())
+    if covered == 0:
+        return np.nan, 0.0
+    return float((w[present] * table.loc[present, "ever_pct"]).sum() / covered), covered
+
+
+def aggregate_across_datasets(frames: List[pd.DataFrame], ddof: int = 0) -> pd.DataFrame:
+    """Mean and standard deviation of a per-dataset frame, taken over the datasets.
+
+    ``frames`` are one :func:`prevalence_stats` frame per generated dataset, sharing an
+    index. Every quantity is computed per dataset first and only then averaged, never
+    pooled into one cohort. ``ddof=0`` matches the other evaluation code.
+
+    Returns a frame indexed like the inputs, with ``(statistic, "mean")`` and
+    ``(statistic, "std")`` columns.
+    """
+    assert frames, "no datasets to aggregate"
+    index = frames[0].index
+    for f in frames:
+        assert f.index.equals(index), "the frames describe different endpoints"
+    stacked = pd.concat(frames, keys=range(len(frames)), names=["dataset"])
+    numeric = stacked.select_dtypes("number").groupby(level=-1, sort=False)
+    mean, std = numeric.mean(), numeric.std(ddof=ddof)
+    out = pd.concat({"mean": mean, "std": std}, axis=1).swaplevel(axis=1)
+    return out.loc[index, [(c, s) for c in mean.columns for s in ("mean", "std")]]
+
+
+def fmt_mean_std(mean, std, decimals: int = 1, pm: str = "\u00b1") -> str:
+    """``mean +/- std``; ``--`` when there is nothing to summarise.
+
+    ``pm`` is the separator: the default reads in a notebook, ``"$\\pm$"`` in LaTeX.
+    """
+    if pd.isna(mean):
+        return "--"
+    return f"{float(mean):.{decimals}f} {pm} {float(std):.{decimals}f}"
+
+
+# --------------------------------------------------------------------------- comparison tables
+# the three blocks of the synthetic-vs-real table, and the statistic each reads
+COMPARISON_BLOCKS: Tuple[Tuple[str, str], ...] = (
+    ("Ever critical (%)", "ever_pct"),
+    ("Critical at first visit (%)", "first_visit_pct"),
+    ("Days to the critical state, median [IQR]", "days_to_critical"),
+)
+
+
+def endpoint_comparison(
+    real_df: pd.DataFrame, runs: Dict[str, List[pd.DataFrame]], real_label: str = "Real (train)"
+) -> pd.DataFrame:
+    """Real against one or more generated cohorts, laid out as the paper's endpoint table.
+
+    ``runs`` maps a label to that model's generated cohorts (:func:`synthetic_cohort`
+    frames), in the order the columns should read; the same call therefore serves a
+    two-source table and a three-source one. Endpoints are the columns, and the rows are
+    the three blocks of :data:`COMPARISON_BLOCKS` with one row per source in each.
+
+    Cells are finished strings: percentages as ``mean +/- sd`` over the datasets, times as
+    ``median [q1--q3]`` of the per-dataset quantiles. Every number is computed per dataset
+    before being averaged, by :func:`aggregate_across_datasets`.
+    """
+    real = prevalence_stats(real_df)
+    aggregated = {
+        label: aggregate_across_datasets([prevalence_stats(c) for c in cohorts])
+        for label, cohorts in runs.items()
+    }
+    shorts = [short for short, _, _ in ENDPOINTS.values()]
+
+    def percent_cells(statistic, label):
+        if label is None:
+            return [f"{real.loc[short, statistic]:.1f}" for short in shorts]
+        agg = aggregated[label]
+        return [
+            fmt_mean_std(agg.loc[short, (statistic, "mean")], agg.loc[short, (statistic, "std")])
+            for short in shorts
+        ]
+
+    def time_cells(label):
+        quantiles = ("median", "q1", "q3")
+        if label is None:
+            return [fmt_miqr(*(real.loc[short, f"days_to_critical_{q}"] for q in quantiles))
+                    for short in shorts]
+        agg = aggregated[label]
+        return [fmt_miqr(*(agg.loc[short, (f"days_to_critical_{q}", "mean")] for q in quantiles))
+                for short in shorts]
+
+    sources = [(real_label, None)] + [(label, label) for label in runs]
+    index, rows = [], []
+    for block, statistic in COMPARISON_BLOCKS:
+        for name, label in sources:
+            index.append((block, name))
+            rows.append(time_cells(label) if statistic == "days_to_critical"
+                        else percent_cells(statistic, label))
+    columns = pd.MultiIndex.from_tuples(
+        [(short, LONG_NAME_ABBREV.get(long_, long_)) for short, long_, _ in ENDPOINTS.values()]
+    )
+    return pd.DataFrame(rows, index=pd.MultiIndex.from_tuples(index), columns=columns)
+
+
+def controls(real_df: pd.DataFrame, runs: Dict[str, List[pd.DataFrame]]) -> pd.Series:
+    """The checks the comparison table rests on, one value each rather than a table.
+
+    Follow-up length, the range of the denominator over the five endpoints, and the
+    ever-critical gap with and without standardising the length difference away.
+    """
+    real_visits, real_stats = visit_stats(real_df), prevalence_stats(real_df)
+    weights = {e: visit_count_weights(real_df, e) for e in ENDPOINTS}
+    shorts = [short for short, _, _ in ENDPOINTS.values()]
+
+    def minmax(values) -> str:
+        return f"{float(np.min(values)):.1f}--{float(np.max(values)):.1f}"
+
+    entries = {
+        "Real: mean visits per patient": f"{real_visits['visits_mean']:.2f}",
+        "Real: single-visit patients (%)": f"{real_visits['single_visit_pct']:.1f}",
+        "Real: defining item observed (%), min--max": minmax(real_stats["observed_pct"]),
+    }
+    for label, cohorts in runs.items():
+        visits = pd.DataFrame([visit_stats(c) for c in cohorts])
+        agg = aggregate_across_datasets([prevalence_stats(c) for c in cohorts])
+        crude, matched = [], []
+        for e, short in zip(ENDPOINTS, shorts):
+            reference = real_stats.loc[short, "ever_pct"]
+            crude.append(agg.loc[short, ("ever_pct", "mean")] - reference)
+            matched.append(
+                np.mean([standardized_ever_pct(c, e, weights[e])[0] for c in cohorts]) - reference
+            )
+        for field, decimals in (("visits_mean", 2), ("single_visit_pct", 1)):
+            name = "mean visits per patient" if field == "visits_mean" else "single-visit patients (%)"
+            entries[f"{label}: {name}"] = fmt_mean_std(
+                visits[field].mean(), visits[field].std(ddof=0), decimals
+            )
+        entries[f"{label}: defining item observed (%), min--max"] = minmax(
+            agg[("observed_pct", "mean")]
+        )
+        entries[f"{label}: ever-critical gap, crude (pp)"] = f"{np.mean(crude):+.1f}"
+        entries[f"{label}: ever-critical gap, length-matched (pp)"] = f"{np.mean(matched):+.1f}"
+    return pd.Series(entries)
+
+
+def to_latex(df: pd.DataFrame, caption: str, label: str) -> str:
+    """LaTeX source for a finished comparison frame, in the style of the paper's tables.
+
+    Nothing here computes or rounds: ``df`` already carries formatted cells. A two-level
+    column index prints as two header rows, a two-level row index as ``\\multicolumn`` block
+    headers with the sources indented beneath. Only ``%`` and ``+/-`` are rewritten; every
+    other character is passed through, so a frame may carry LaTeX directly.
+    """
+    n = df.shape[1]
+
+    def cell(text) -> str:
+        return str(text).replace("%", "\\%").replace("\u00b1", "$\\pm$")
+
+    lines = [
+        "\\begin{table}[!t]",
+        "\\centering",
+        "{\\footnotesize",
+        "\\begin{tabular}{@{}l" + "r" * n + "@{}}",
+        "\\toprule",
+    ]
+    header_levels = list(zip(*df.columns)) if df.columns.nlevels > 1 else [tuple(df.columns)]
+    lines += [" & " + " & ".join(cell(c) for c in level) + " \\\\" for level in header_levels]
+    lines.append("\\midrule")
+
+    block_seen = None
+    for index, row in df.iterrows():
+        name = index
+        if df.index.nlevels > 1:
+            block, name = index[0], f"\\quad {index[-1]}"
+            if block != block_seen:
+                if block_seen is not None:
+                    lines.append("\\midrule")
+                lines.append(f"\\multicolumn{{{n + 1}}}{{@{{}}l}}{{\\textbf{{{cell(block)}}}}} \\\\")
+                block_seen = block
+        lines.append(f"{cell(name)} & " + " & ".join(cell(v) for v in row) + " \\\\")
+
+    lines += [
+        "\\bottomrule",
+        "\\end{tabular}}",
+        f"\\caption{{{caption}}}",
+        f"\\label{{{label}}}",
         "\\end{table}",
     ]
     return "\n".join(lines)

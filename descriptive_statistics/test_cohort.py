@@ -456,8 +456,7 @@ def test_latex_endpoint_tables(toy):
     summary, _, _ = C.endpoint_summary(toy)
     main = C.latex_endpoint_table(summary)
     assert_latex_rows(main, n_cols=6)
-    # the layout the manuscript settled on: a scriptsize tabular at 3pt column padding fits the
-    # 390pt text column (378pt), and [!t] because [t] defers the float to the end of the paper
+    # the settled layout: scriptsize at 3pt column padding, and [!t] rather than [t]
     assert main.startswith("\\begin{table}[!t]\n\\centering\n{\\scriptsize\n\\setlength{\\tabcolsep}{3pt}\n")
     assert "\\begin{tabular}{@{}lrrrrr@{}}" in main
     assert "\\end{tabular}}" in main                         # closes the \scriptsize group
@@ -492,3 +491,317 @@ def test_latex_endpoint_tables(toy):
     assert "C2 (Comm.\\ device) & " in split                   # same abbreviation as the endpoint table
     assert "\\caption{Snapshots of the 180-day prognostic task per endpoint and split, " in split
     assert "\\label{table:data.endpoint.split}" in split
+
+
+# --------------------------------------------------------------------------- synthetic cohorts
+def make_generated(ref, deltas, split_col=False, **items):
+    """A generated patient, in the shape ``sample_to_df`` emits: per-visit day deltas."""
+    rows = []
+    for i, d in enumerate(deltas):
+        row = {"REF": float(ref), C.DELTA_COLUMN: float(d)}
+        for item in C.ITEMS:
+            v = items.get(item, 4)
+            row[item] = float(v[i] if isinstance(v, (list, tuple)) else v)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+@pytest.fixture
+def toy_generated():
+    return pd.concat(
+        [
+            make_generated(1, [0.0, 100.0, 150.0, 150.0], P12=[4, 4, 3, 2]),  # C1 incident at day 250
+            make_generated(2, [0.0, 60.0], P12=[4, 4]),                       # C1 never
+            make_generated(3, [0.0], P12=[1]),                                # C1 prevalent
+            make_generated(4, [0.0, 30.0], P12=[-1, -1]),                     # C1 excluded
+        ],
+        ignore_index=True,
+    )
+
+
+def test_synthetic_cohort_accumulates_deltas(toy_generated):
+    out = C.synthetic_cohort(toy_generated)
+    assert list(out.columns) == ["REF", "split", "visit_idx", "t_days", *C.ITEMS]
+    assert out["visit_idx"].tolist() == [0, 1, 2, 3, 0, 1, 0, 0, 1]
+    assert out["t_days"].tolist() == [0.0, 100.0, 250.0, 400.0, 0.0, 60.0, 0.0, 0.0, 30.0]
+    assert (out["split"] == "synthetic").all()
+
+
+def test_synthetic_cohort_drops_the_first_delta():
+    """A generator emits a delta for the first visit; the encoder writes 0 there.
+
+    HealthGym's is a fraction of a day, and carrying it would add that offset to every
+    time measured from the first visit.
+    """
+    gen = make_generated(1, [7.0, 100.0, 50.0])
+    assert C.synthetic_cohort(gen)["t_days"].tolist() == [0.0, 100.0, 150.0]
+
+
+def test_synthetic_cohort_keeps_the_emitted_visit_order():
+    """Visit order is the emission order, not the delta order: no sorting on time."""
+    gen = make_generated(1, [0.0, 200.0, 5.0], P12=[4, 3, 2])
+    out = C.synthetic_cohort(gen)
+    assert out["t_days"].tolist() == [0.0, 200.0, 205.0]
+    assert out["P12"].tolist() == [4.0, 3.0, 2.0]
+
+
+def test_synthetic_cohort_rejects_undecoded_items():
+    """Category codes (0..5, missing at 0) would sit on the wrong side of every rule."""
+    gen = make_generated(1, [0.0, 100.0], P12=[5, 4])   # 5 is a code, not a raw score
+    with pytest.raises(AssertionError):
+        C.synthetic_cohort(gen)
+
+
+def test_synthetic_cohort_rejects_negative_deltas():
+    with pytest.raises(AssertionError):
+        C.synthetic_cohort(make_generated(1, [0.0, -3.0]))
+
+
+def test_synthetic_cohort_requires_the_columns_it_reads():
+    with pytest.raises(AssertionError):
+        C.synthetic_cohort(make_generated(1, [0.0, 10.0]).drop(columns=["P12"]))
+
+
+def test_prevalence_stats(toy_generated):
+    stats = C.prevalence_stats(C.synthetic_cohort(toy_generated))
+    row = stats.loc["C1"]
+    assert (row["n_patients"], row["n_observed"], row["n_excluded"]) == (4, 3, 1)
+    assert (row["n_prevalent"], row["n_incident"], row["n_never"]) == (1, 1, 1)
+    assert row["ever_pct"] == pytest.approx(200 / 3)         # prevalent + incident, of 3 observed
+    assert row["first_visit_pct"] == pytest.approx(100 / 3)
+    assert row["incident_pct"] == pytest.approx(100 / 3)
+    assert row["observed_pct"] == pytest.approx(75.0)
+    assert row["days_to_critical_median"] == 250             # the one incident patient
+    assert stats.loc["C2", "ever_pct"] == 0.0                # P1 = 4 everywhere in the fixture
+    assert pd.isna(stats.loc["C2", "days_to_critical_median"])
+
+
+def test_prevalence_stats_agrees_with_endpoint_summary(toy):
+    """The real path and the generated path read the same per-patient statuses."""
+    summary, _, _ = C.endpoint_summary(toy)
+    stats = C.prevalence_stats(toy)
+    for e, (short, _, _) in C.ENDPOINTS.items():
+        v = lambda stat: C.summary_value(summary, e, stat)
+        assert stats.loc[short, "n_observed"] == v("patients_observed")
+        assert stats.loc[short, "n_prevalent"] == v("prevalent")
+        assert stats.loc[short, "n_incident"] == v("incident")
+        assert stats.loc[short, "ever_pct"] == pytest.approx(
+            100.0 * v("ever_critical") / v("patients_observed")
+        )
+        assert stats.loc[short, "days_to_critical_median"] == pytest.approx(
+            v("days_to_transition_median"), nan_ok=True
+        )
+
+
+@needs_data
+def test_prevalence_stats_reproduces_the_published_endpoint_table():
+    """The real column of the synthetic comparison is the table already in the paper.
+
+    A generated cohort is only comparable with it if the same function reproduces it, so
+    these are the published percentages and medians, not recomputed ones.
+    """
+    stats = C.prevalence_stats(C.load_analysis_cohort())
+    published = {                 # ever %, at first visit %, median days to critical
+        "C1": (48.0, 7.4, 275),
+        "C2": (33.9, 9.0, 304),
+        "C3": (46.3, 15.7, 324),
+        "C4": (66.6, 23.7, 319),
+        "C5": (43.3, 8.8, 442),
+    }
+    for short, (ever, first, days) in published.items():
+        row = stats.loc[short]
+        assert round(row["ever_pct"], 1) == ever, short
+        assert round(row["first_visit_pct"], 1) == first, short
+        assert abs(row["days_to_critical_median"] - days) <= 0.5, short
+
+
+@needs_data
+def test_synthetic_path_round_trips_the_real_cohort():
+    """Feed the real cohort's own visit deltas through the generated-data path.
+
+    Every number must come back unchanged: the two paths differ only in whether time
+    arrives as dates or as the deltas the model emits, and this is what licenses reading
+    the real and the generated columns off one function.
+    """
+    real = C.load_analysis_cohort()
+    generated = real.copy()
+    generated[C.DELTA_COLUMN] = real.groupby("REF")["t_days"].diff().fillna(0.0)
+    out = C.synthetic_cohort(generated)
+    assert out["t_days"].tolist() == real["t_days"].tolist()
+    assert out["visit_idx"].tolist() == real["visit_idx"].tolist()
+    pd.testing.assert_frame_equal(
+        C.prevalence_stats(out), C.prevalence_stats(real), check_dtype=False
+    )
+
+
+def test_visit_stats(toy):
+    stats = C.visit_stats(toy)
+    assert (stats["n_patients"], stats["n_visits"]) == (8, 17)
+    assert stats["visits_mean"] == pytest.approx(17 / 8)
+    assert stats["visits_max"] == 4
+    assert stats["single_visit_pct"] == pytest.approx(12.5)   # patient 3 only
+    assert stats["followup_days_median"] == pytest.approx(55.0)
+
+
+def test_visit_count_strata():
+    strata = C.visit_count_strata([1, 2, 4, 5, 6, 7, 9, 10, 14, 15, 40])
+    assert strata.tolist() == ["1", "2", "4", "5-6", "5-6", "7-9", "7-9", "10-14", "10-14", "15+", "15+"]
+    assert list(strata.cat.categories) == ["1", "2", "3", "4", "5-6", "7-9", "10-14", "15+"]
+
+
+def test_ever_critical_by_visit_count(toy):
+    table = C.ever_critical_by_visit_count(toy, 1)
+    assert table.loc["1", "n_observed"] == 1 and table.loc["1", "ever_pct"] == 100.0   # patient 3
+    assert table.loc["2", "n_observed"] == 5 and table.loc["2", "ever_pct"] == 20.0    # 5 of 2,5,6,7,8
+    assert table.loc["4", "n_observed"] == 1 and table.loc["4", "ever_pct"] == 100.0   # patient 1
+    assert table.loc["3", "n_observed"] == 0 and pd.isna(table.loc["3", "ever_pct"])
+    assert table["n_observed"].sum() == 7      # patient 4, P12 missing throughout, is excluded
+
+
+def test_standardized_ever_pct_is_the_crude_rate_under_its_own_weights(toy):
+    weights = C.visit_count_weights(toy, 1)
+    assert weights.sum() == pytest.approx(1.0)
+    value, covered = C.standardized_ever_pct(toy, 1, weights)
+    assert covered == pytest.approx(1.0)
+    assert value == pytest.approx(C.prevalence_stats(toy).loc["C1", "ever_pct"])
+
+
+def test_standardized_ever_pct_reweights_to_the_reference_lengths():
+    """Two cohorts with the same stratum-specific rates and different lengths.
+
+    The crude rates differ, the standardised ones do not: that is the artefact the
+    length-matched comparison exists to remove.
+    """
+    def cohort(n_short, n_long):
+        # every patient crosses at the second visit, so only the long ones are ever seen
+        parts = [make_patient(i, [0, 100], P12=[4, 4]) for i in range(n_short)]
+        parts += [make_patient(100 + i, [0, 100, 200, 300, 400], P12=[4, 4, 3, 3, 3])
+                  for i in range(n_long)]
+        return C.add_visit_columns(pd.concat(parts, ignore_index=True))
+
+    reference, generated = cohort(10, 10), cohort(30, 10)
+    assert C.prevalence_stats(generated).loc["C1", "ever_pct"] == pytest.approx(25.0)
+    assert C.prevalence_stats(reference).loc["C1", "ever_pct"] == pytest.approx(50.0)
+    value, covered = C.standardized_ever_pct(generated, 1, C.visit_count_weights(reference, 1))
+    assert value == pytest.approx(50.0) and covered == pytest.approx(1.0)
+
+
+def test_standardized_ever_pct_reports_the_weight_it_could_not_cover():
+    reference = C.add_visit_columns(
+        pd.concat(
+            [make_patient(1, [0, 100], P12=[4, 3]), make_patient(2, [0] * 5, P12=[4] * 5)],
+            ignore_index=True,
+        )
+    )
+    generated = C.add_visit_columns(make_patient(3, [0, 100], P12=[4, 3]))
+    value, covered = C.standardized_ever_pct(generated, 1, C.visit_count_weights(reference, 1))
+    assert covered == pytest.approx(0.5)   # the reference's 5-visit stratum has no counterpart
+    assert value == pytest.approx(100.0)   # and what is left is renormalised, not zero-filled
+
+
+def test_aggregate_across_datasets():
+    frames = [
+        pd.DataFrame({"ever_pct": [10.0, 20.0], "name": ["NIV", "PEG"]}, index=["C1", "C3"]),
+        pd.DataFrame({"ever_pct": [14.0, 20.0], "name": ["NIV", "PEG"]}, index=["C1", "C3"]),
+    ]
+    out = C.aggregate_across_datasets(frames)
+    assert out.index.tolist() == ["C1", "C3"]
+    assert out.columns.tolist() == [("ever_pct", "mean"), ("ever_pct", "std")]
+    assert out.loc["C1", ("ever_pct", "mean")] == pytest.approx(12.0)
+    assert out.loc["C1", ("ever_pct", "std")] == pytest.approx(2.0)     # ddof = 0
+    assert out.loc["C3", ("ever_pct", "std")] == pytest.approx(0.0)
+
+
+def test_aggregate_across_datasets_rejects_mismatched_frames():
+    a = pd.DataFrame({"ever_pct": [1.0]}, index=["C1"])
+    b = pd.DataFrame({"ever_pct": [1.0]}, index=["C2"])
+    with pytest.raises(AssertionError):
+        C.aggregate_across_datasets([a, b])
+    with pytest.raises(AssertionError):
+        C.aggregate_across_datasets([])
+
+
+def test_fmt_mean_std():
+    assert C.fmt_mean_std(35.4, 0.7) == "35.4 \u00b1 0.7"
+    assert C.fmt_mean_std(149.8, 12.0, decimals=0) == "150 \u00b1 12"
+    assert C.fmt_mean_std(35.4, 0.7, pm="$\\pm$") == "35.4 $\\pm$ 0.7"
+    assert C.fmt_mean_std(np.nan, np.nan) == "--"
+
+
+# --------------------------------------------------------------------------- comparison tables
+@pytest.fixture
+def toy_runs(toy):
+    """Two identical 'generated' datasets, so every mean is the real value and every sd 0."""
+    return {"Model": [toy, toy]}
+
+
+def test_endpoint_comparison_layout(toy, toy_runs):
+    table = C.endpoint_comparison(toy, toy_runs)
+    assert table.index.tolist() == [
+        (block, source)
+        for block, _ in C.COMPARISON_BLOCKS
+        for source in ("Real (train)", "Model")
+    ]
+    assert table.columns.tolist() == [
+        ("C1", "NIV"), ("C2", "Comm.\\ device"), ("C3", "PEG"),
+        ("C4", "Caregiver"), ("C5", "Wheelchair"),
+    ]
+
+
+def test_endpoint_comparison_cells(toy, toy_runs):
+    table = C.endpoint_comparison(toy, toy_runs)
+    real = C.prevalence_stats(toy)
+    for block, statistic in C.COMPARISON_BLOCKS[:2]:
+        expected = [f"{real.loc[short, statistic]:.1f}" for short, _, _ in C.ENDPOINTS.values()]
+        assert table.loc[(block, "Real (train)")].tolist() == expected
+        # identical datasets: the mean is the real value and the spread is zero
+        assert table.loc[(block, "Model")].tolist() == [f"{v} ± 0.0" for v in expected]
+    times = C.COMPARISON_BLOCKS[2][0]
+    real_times = table.loc[(times, "Real (train)")]
+    assert real_times[("C1", "NIV")] == "215 [198--232]"                 # events at 180 and 250
+    assert real_times[("C2", "Comm.\\ device")] == "--"                  # nobody crosses C2
+    assert table.loc[(times, "Model")].tolist() == real_times.tolist()
+
+
+def test_endpoint_comparison_keeps_the_run_order(toy):
+    table = C.endpoint_comparison(toy, {"B": [toy], "A": [toy]}, real_label="Real")
+    assert [source for _, source in table.index[:3]] == ["Real", "B", "A"]
+
+
+def test_controls(toy, toy_runs):
+    values = C.controls(toy, toy_runs)
+    visits, stats = C.visit_stats(toy), C.prevalence_stats(toy)
+    assert values["Real: mean visits per patient"] == f"{visits['visits_mean']:.2f}"
+    assert values["Real: single-visit patients (%)"] == f"{visits['single_visit_pct']:.1f}"
+    assert values["Real: defining item observed (%), min--max"] == (
+        f"{stats['observed_pct'].min():.1f}--{stats['observed_pct'].max():.1f}"
+    )
+    assert values["Model: mean visits per patient"] == f"{visits['visits_mean']:.2f} ± 0.00"
+    # the reference standardised to itself, so both gaps vanish
+    assert values["Model: ever-critical gap, crude (pp)"] == "+0.0"
+    assert values["Model: ever-critical gap, length-matched (pp)"] == "+0.0"
+
+
+def test_to_latex():
+    df = pd.DataFrame(
+        [["1.0 ± 0.1", "2.0 ± 0.2"], ["3 [1--5]", "4 [2--6]"]],
+        index=pd.MultiIndex.from_tuples([("Ever critical (%)", "Real"), ("Days", "Real")]),
+        columns=pd.MultiIndex.from_tuples([("C1", "NIV"), ("C2", "PEG")]),
+    )
+    out = C.to_latex(df, "A caption.", "table:x").split("\n")
+    assert out[0] == "\\begin{table}[!t]"
+    assert "{\\footnotesize" in out and "\\begin{tabular}{@{}lrr@{}}" in out
+    assert out[-3:] == ["\\caption{A caption.}", "\\label{table:x}", "\\end{table}"]
+    assert " & C1 & C2 \\\\" in out and " & NIV & PEG \\\\" in out
+    # % and +/- are the two characters that read one way in a notebook and another in LaTeX
+    assert "\\multicolumn{3}{@{}l}{\\textbf{Ever critical (\\%)}} \\\\" in out
+    assert "\\quad Real & 1.0 $\\pm$ 0.1 & 2.0 $\\pm$ 0.2 \\\\" in out
+    assert "\\quad Real & 3 [1--5] & 4 [2--6] \\\\" in out    # ranges pass through untouched
+    assert out.count("\\midrule") == 2                        # header, then between the blocks
+
+
+def test_to_latex_flat_index():
+    df = pd.DataFrame([["a"]], index=["Row"], columns=["C1"])
+    out = C.to_latex(df, "c", "l").split("\n")
+    assert " & C1 \\\\" in out and "Row & a \\\\" in out
+    assert not any(line.startswith("\\multicolumn") for line in out)
