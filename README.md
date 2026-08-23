@@ -20,15 +20,23 @@
 
 ## Abstract
 
-Data scarcity remains a fundamental barrier to applying machine learning in precision medicine, particularly for rare diseases where patient cohorts are inherently small and privacy constraints limit data sharing.
+Precision medicine depends on machine learning, but data scarcity persists. Limited resources, privacy constraints, and low disease incidence restrict the data available. Synthetic data offers a path forward.
 
-We introduce **TimeHealthGAN**, a generative adversarial framework for synthesizing mixed-type longitudinal clinical data with variable-length sequences. Built upon the TimeGAN architecture, TimeHealthGAN jointly learns an embedding space and adversarial dynamics to capture both static patient attributes and temporal clinical trajectories. We extensively evaluated the model on a longitudinal cohort of patients with Amyotrophic Lateral Sclerosis (*N* = 1,520) across multiple dimensions: statistical fidelity, prognostic utility, semantic plausibility, privacy preservation, and expert clinician assessment.
+We introduce **TimeHealthGAN**, a generative adversarial network for mixed-type longitudinal clinical data. It generates continuous, ordinal, and nominal categorical features across variable-length patient histories, and models static attributes in a separate stream from the temporal measurements. Supervision acts on decoded records rather than latent vectors, penalizing implausible trajectories. We validate the model on a longitudinal Amyotrophic Lateral Sclerosis cohort (*N* = 1,560) using an evaluation framework spanning statistical fidelity, downstream prognostic tasks, clinical semantic rules, privacy metrics, and expert clinician assessment.
 
-The model demonstrated robust privacy guarantees (7% disclosure risk, below the 9% regulatory threshold) and captured distributional patterns across diverse feature types. Prognosis models trained on synthetic data matched real-data performance on 3 of 5 clinically relevant endpoints. We further provide a comparative analysis with PatientFlow, a flow-matching approach, revealing distinct error profiles between generative paradigms.
+The model captures distributional patterns at 8% disclosure risk, below the 9% regulatory threshold. All 100 synthetic datasets satisfy the clinical rule on score progression, and prognostic models trained on synthetic datasets match or exceed real-data performance on four of five endpoints. Challenges persist in inter-feature temporal dependencies, onset consistency, and statistical fidelity for rare categories. TimeHealthGAN outperforms Health Gym, an adversarial baseline trained on the same cohort, on distributional similarity, temporal trajectories, and most prognostic endpoints. PatientFlow, a flow-matching model, leads on inter-feature structure and prognostic accuracy. In the clinician assessment, 8 of 12 TimeHealthGAN synthetic patients passed as real, against 5 of 12 for PatientFlow and 4 of 12 for Health Gym.
 
 ## Overview
 
-TimeHealthGAN is a generative adversarial framework for modeling longitudinal patient data, adapting the TimeGAN architecture for mixed-type clinical data generation. The framework comprises five networks — an embedder, recovery network, generator, discriminator, and supervisor — that jointly learn to produce realistic synthetic patient trajectories while preserving the statistical properties of the original data. This approach enables researchers to share synthetic datasets, and augment existing ones, that maintain clinical utility without compromising patient privacy.
+TimeHealthGAN is a generative adversarial framework for modeling longitudinal patient data, adapting the TimeGAN architecture for mixed-type clinical data generation. The framework comprises five networks — an embedder, recovery network, generator, discriminator, and supervisor — that jointly learn to produce realistic synthetic patient trajectories while preserving the statistical properties of the original data. Static attributes are generated once per patient in their own stream, then condition the temporal generator, so a patient's demographics stay fixed across their whole record.
+
+Three additions act on the joint adversarial stage, all of them on the **decoded record** rather than on the latent code:
+
+- **Data-space critics** (static, temporal, and joint) score the decoded patient the way a reader of the data would, which is what lets clinical implausibility be penalized directly.
+- **Per-component gating** pauses each critic while its own loss sits below a threshold, so no single critic can run away and suppress the severity states the prognostic endpoints depend on.
+- **Frequency matching** aligns cohort-level category proportions with inverse-frequency weighting and a floor, because per-record critics cannot police how often a rare category appears across the cohort.
+
+This approach enables researchers to share synthetic datasets, and augment existing ones, that maintain clinical utility without compromising patient privacy.
 
 ## Installation
 
@@ -94,7 +102,7 @@ To implement a custom DataModule:
 
 ### Experimental Dataset
 
-In our paper, we used a dataset of Amyotrophic Lateral Sclerosis (ALS) patients, collected at the Lisbon ALS clinic (Centro Hospitalar Lisboa Norte), consisting of a longitudinal cohort of 1,520 patients regularly followed at the clinic. It is structured as a CSV file with each row representing an observation for a patient at a specific timepoint. The static columns (Gender, Age, NIV, ...) all have the same value across the referenced patient, while the temporal ones may change (P1 through P12).
+In our paper, we used a dataset of Amyotrophic Lateral Sclerosis (ALS) patients, collected at the Lisbon ALS clinic (Centro Hospitalar Lisboa Norte), consisting of a longitudinal cohort of 1,560 patients regularly followed at the clinic, with 28 static and 13 temporal features. After excluding patients with no observed ALSFRS-R values, 1,520 patients remain, split 90/10 into 1,370 for training the generative model and 150 for prognosis evaluation. It is structured as a CSV file with each row representing an observation for a patient at a specific timepoint. The static columns (Gender, Age, NIV, ...) all have the same value across the referenced patient, while the temporal ones may change (P1 through P12).
 
 Below is an example of this data format (synthetic example):
 
@@ -120,22 +128,36 @@ The repository is organized as follows:
 ```
 TimeHealthGAN/
 ├── docs/
-│   └── assets/               # Documentation assets
-├── timehealthgan/             # Core package
-│   ├── models.py              # TimeHealthGAN model implementation
-│   ├── data.py                # Data handling utilities
-│   └── metrics.py             # Evaluation metrics
-├── evaluation_notebooks/      # Notebooks for model evaluation
-├── train_notebooks/           # Notebooks for model training
-└── setup.py                   # Package installation script
+│   ├── assets/                        # Documentation assets
+│   └── healthgym-deviations-doc.md    # Health Gym baseline: every change to the reference port
+├── timehealthgan/                     # Core package
+│   ├── models.py                      # TimeHealthGAN model implementation
+│   ├── data.py                        # Data handling utilities
+│   ├── metrics.py                     # Evaluation metrics
+│   └── baselines/                     # Health Gym V1 baseline (port, adapter, verification checks)
+├── descriptive_statistics/            # Cohort and clinical endpoint statistics
+├── evaluation_notebooks/              # Notebooks for model evaluation
+├── train_notebooks/                   # Notebooks for model training
+└── setup.py                           # Package installation script
 ```
 
 ## Notebooks
+
+Every evaluation notebook opens with a `MODEL` / `version` pair that selects the checkpoint to evaluate, and every artifact it writes (pickles, figures, workbooks) carries that model stem, so results from different runs and different models cannot overwrite each other.
 
 ### Training Notebooks
 
 1. **train_timehealthgan.ipynb**
    - Training of the TimeHealthGAN generative model
+   - Carries the exact configuration of the run reported in the paper, including the data-space critics, the per-component gating, and the frequency matching described in the Overview
+   - Also holds the Optuna objective used to select the architecture and learning rate
+
+2. **train_healthgym.ipynb** / **sample_healthgym.ipynb**
+   - Training and sampling for the Health Gym V1 baseline (see below)
+   - The training notebook carries the configuration of the reported baseline run; the sampling notebook draws the 100 synthetic cohorts from it
+
+3. **healthgym_art_sanity.ipynb**
+   - Reproduction of Health Gym on its own published ART-for-HIV cohort, as a control on the port
 
 ### Evaluation Notebooks
 
@@ -167,6 +189,50 @@ TimeHealthGAN/
    - Analysis of clinical expert evaluation results
    - Confusion matrix generation and statistical analysis of expert discrimination ability
    - Confidence level analysis and reasoning categorization
+
+8. **prevelance_synthetic.ipynb**
+   - Clinical endpoint prevalence and time to transition, synthetic against real
+   - Reads the generated datasets already on disk and emits the paper's endpoint comparison tables as LaTeX
+
+### Descriptive Statistics
+
+`descriptive_statistics/` holds the code behind the cohort and endpoint tables of the paper, rather than a model evaluation.
+
+- **cohort.py** — cohort loader reproducing the training pipeline's exclusions, the raw-scale C1–C5 endpoint rules, per-patient status and 180-day snapshot labelling, Kaplan–Meier cumulative incidence (statsmodels), and the LaTeX table builders. `test_cohort.py` covers it, including snapshot-for-snapshot agreement with the data module.
+- **cohort_table1_temporal.ipynb** — the longitudinal follow-up block of Table 1.
+- **endpoint_statistics.ipynb** — endpoint statistics, train/test balance, and the cumulative-incidence figure.
+
+## Health Gym Baseline
+
+`timehealthgan/baselines/` holds a port of the Health Gym V1 WGAN-GP ([Kuo et al., 2022](https://doi.org/10.1038/s41597-022-01784-7)), trained on the same cohort, through the same data module, for the same number of generator steps as TimeHealthGAN's joint phase. It is the published, third-party, adversarial comparator of the paper.
+
+| module | role |
+| --- | --- |
+| `healthgym_v1.py` | port of the published model and training loop |
+| `healthgym_schema.py` | ALS feature list → Health Gym layout, and the encode/decode pair |
+| `healthgym_data.py` | sequence-length batching (exact-length buckets and the prefix curriculum) |
+| `healthgym_adapter.py` | the wrapper the evaluation notebooks consume |
+| `healthgym_checks.py` | twelve verification checks |
+
+Health Gym was written for a cohort where every patient has exactly 60 visits, so running it on a ragged cohort takes a number of changes. **[docs/healthgym-deviations-doc.md](docs/healthgym-deviations-doc.md) lists every one of them**, with the reason and the direction of its effect on the baseline's own results. The baseline's hyperparameters are Health Gym's published values, untouched.
+
+The reported run is `train_healthgym.ipynb` as committed: Health Gym's prefix-truncation ladder rescaled to the visit counts this cohort holds, one batch per length, 8,334 epochs across their two stages, capped at 50,000 generator steps per stage so the run totals the 100,000 steps of TimeHealthGAN's joint phase. That takes about seven hours on one RTX 3090 Ti, so run it detached rather than in a session a dropped connection can kill:
+
+```bash
+cd train_notebooks
+nohup env JUPYTER_PATH=~/miniconda3/envs/timehealthgan/share/jupyter \
+~/miniconda3/envs/timehealthgan/bin/jupyter nbconvert --to notebook --execute \
+    --inplace --ExecutePreprocessor.timeout=-1 \
+    train_healthgym.ipynb > train_healthgym.log 2>&1 &
+```
+
+Then run `sample_healthgym.ipynb`, with its `VERSION` set to the timestamp the training notebook printed, to draw the 100 synthetic cohorts the evaluation notebooks read. Both notebooks refuse to overwrite an existing run's artifacts.
+
+The verification checks run on their own, and need no GPU:
+
+```bash
+python -m timehealthgan.baselines.healthgym_checks
+```
 
 ## Citation
 
